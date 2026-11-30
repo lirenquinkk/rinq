@@ -28,6 +28,7 @@
     const nf = (n, digits = 0) => n.toLocaleString(locale, { maximumFractionDigits: digits, minimumFractionDigits: digits });
     const compact = (n) => new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
     const sum = (a) => a.reduce((x, y) => x + y, 0);
+    const DAY_MS = 86_400_000;
     const $ = (id) => document.getElementById(id);
     const el = (tag, props = {}, ...kids) => {
       const node = Object.assign(document.createElement(tag), props);
@@ -165,7 +166,15 @@
       for (const n of [7, 28, 90]) {
         const button = el('button', { type: 'button', textContent: fill(t.stDays, { n }) });
         button.setAttribute('aria-pressed', String(state.range === n));
-        button.addEventListener('click', () => { state.range = n; renderAll(true); });
+        button.addEventListener('click', () => {
+          // The video picked stays picked when it is in the new period too; otherwise the top one is.
+          const picked = selectedRow();
+          state.range = n;
+          const at = ordered().slice(0, TOP).findIndex(([row]) => row === picked);
+          if (at < 0) state.showAi = false;
+          state.video = Math.max(0, at);
+          renderAll(true);
+        });
         range.append(button);
       }
     }
@@ -321,15 +330,26 @@
     }
 
     // ---- Top content ----
-    function ordered() {
+    // When a video went out: the example keeps [month, day, 'hh:mm'], a live channel a Date.
+    const publishedOf = (when) => (Array.isArray(when) ? new Date(2026, when[0], when[1], ...when[2].split(':').map(Number)) : when);
+    /** Every video of the channel on show, most viewed first, each with its index in the channel's rows. */
+    function allOrdered() {
       return current().rows.map((row, i) => [row, i]).sort((a, b) => b[0][2] - a[0][2]);
     }
+    /** The videos that went out in the period on show (the example's ends on 27 November, a live one now). */
+    function ordered() {
+      const end = current().live ? Date.now() : new Date(2026, 10, 28).getTime();
+      const from = end - state.range * DAY_MS;
+      return allOrdered().filter(([row]) => publishedOf(row[1]).getTime() >= from);
+    }
     const TOP = 8;
+    const selectedRow = () => { const rows = ordered(); return rows[Math.min(state.video, rows.length - 1, TOP - 1)]?.[0] ?? null; };
     function renderTop() {
       const box = $('top');
       box.textContent = '';
       const rows = ordered();
-      if (!rows.length) { box.append(el('p', { className: 'muted', textContent: t.stNoRows })); return; }
+      const all = current().rows;
+      if (!rows.length) { box.append(el('p', { className: 'muted', textContent: all.length ? t.stNoRowsPeriod : t.stNoRows })); return; }
       const most = Math.max(1, rows[0][0][2]);
       rows.slice(0, TOP).forEach(([[title, , views, , , videoId], idx], i) => {
         const bar = el('i');
@@ -345,6 +365,10 @@
         row.addEventListener('click', () => { state.video = i; state.showAi = false; renderTop(); renderSel(); });
         box.append(row);
       });
+      // A live channel's list is its 50 newest videos: when even the oldest of them is inside the period,
+      // the period goes further back than the list does.
+      const oldest = Math.min(...all.map((row) => publishedOf(row[1]).getTime()));
+      if (current().live && all.length >= 50 && oldest > Date.now() - state.range * DAY_MS) box.append(el('p', { className: 'muted top-note', textContent: t.stTopLatest }));
     }
 
     // ---- Realtime ----
@@ -390,8 +414,9 @@
       const i = Math.min(state.video, rows.length - 1, TOP - 1);
       const [[title, when, views, likes, comments, videoId], idx] = rows[i];
       // A video an hour old has not had its chance yet: yours are compared with videos at least as old
-      // (up to a week), the way the AI's breakdown compares them.
-      let pool = rows.map(([row]) => row);
+      // (up to a week), the way the AI's breakdown compares them, from all the channel's videos, not only
+      // the period's.
+      let pool = allOrdered().map(([row]) => row);
       if (when instanceof Date) {
         const age = Math.min(Date.now() - when.getTime(), 604_800_000);
         const older = pool.filter((row) => row !== rows[i][0] && Date.now() - row[1].getTime() >= age);
@@ -535,10 +560,12 @@
       const note = (text) => box.append(el('p', { className: 'muted', textContent: text }));
       if (!fc || fc.wait !== undefined) return note(fill(t.stFcWait, { days: daysWord(fc?.wait ?? 7) }));
       if (fc.hidden) return note(t.stFcHidden);
+      // A week of numbers, but the bot has not saved a forecast yet: there are no inputs to read.
+      if (fc.soon || !fc.inputs || !window.rinqForecast) return note(t.stFcSoon);
       const pace = (fc.inputs.P ?? 0) * 7;
       const now = Math.round(pace);
       const result = () => window.rinqForecast.forecastOf(fc.inputs, { horizon: fc.horizon, perDay: state.slider === null || state.slider === now ? undefined : state.slider / 7 });
-      if (fc.soon || !window.rinqForecast || !result()) return note(t.stFcSoon);
+      if (!result()) return note(t.stFcSoon);
 
       const big = el('span', { className: 'big-n' });
       const range = el('div', { className: 'big-label' });
@@ -614,7 +641,10 @@
     const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
     const readSession = () => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) ?? 'null'); } catch { return null; } };
-    const writeSession = (session) => { try { session ? localStorage.setItem(SESSION_KEY, JSON.stringify(session)) : localStorage.removeItem(SESSION_KEY); } catch { /* kept for this visit only */ } };
+    const writeSession = (session) => {
+      try { session ? localStorage.setItem(SESSION_KEY, JSON.stringify(session)) : localStorage.removeItem(SESSION_KEY); } catch { /* kept for this visit only */ }
+      window.dispatchEvent(new Event('rinq:session'));
+    };
     const sessionOf = (data) => (typeof data?.access_token === 'string' && typeof data?.refresh_token === 'string'
       ? { access: data.access_token, refresh: data.refresh_token, until: Date.now() + (Number(data.expires_in) || 3600) * 1000, email: data.user?.email ?? '' }
       : null);
@@ -719,7 +749,6 @@
 
     // ---- Your own channels on the dashboard ----
     const AVATAR = /^https:\/\/yt3\.ggpht\.com\//;
-    const DAY_MS = 86_400_000;
     let refreshTimer = 0;
 
     function liveChannel(row, before) {

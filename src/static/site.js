@@ -13,6 +13,21 @@
     if (link.dataset.nav === page) link.setAttribute('aria-current', 'page');
   }
 
+  // The header's button says "Sign in" until the Studio keeps a session (rinq.session, studio.js), and
+  // the account after that. It follows a sign-in or out on this page (rinq:session) and in other tabs.
+  const account = document.getElementById('nav-account');
+  if (account) {
+    const signedOut = account.textContent;
+    const showAccount = () => {
+      let session = null;
+      try { session = JSON.parse(localStorage.getItem('rinq.session') ?? 'null'); } catch { /* storage closed: signed out */ }
+      account.textContent = typeof session?.refresh === 'string' ? account.dataset.signedIn : signedOut;
+    };
+    showAccount();
+    window.addEventListener('rinq:session', showAccount);
+    window.addEventListener('storage', (event) => { if (event.key === null || event.key === 'rinq.session') showAccount(); });
+  }
+
   const header = document.querySelector('.site-header');
   const sentinel = document.querySelector('.top-sentinel');
   if (header && sentinel && 'IntersectionObserver' in window) {
